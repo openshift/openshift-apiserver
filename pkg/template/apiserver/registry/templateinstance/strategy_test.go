@@ -60,6 +60,21 @@ func TestRequesterIdentityMatchesUser(t *testing.T) {
 			expected: true,
 		},
 		{
+			name: "username only (backwards compatible)",
+			requester: &templateapi.TemplateInstanceRequester{
+				Username: "alice",
+			},
+			expected: true,
+		},
+		{
+			name: "username and uid only",
+			requester: &templateapi.TemplateInstanceRequester{
+				Username: "alice",
+				UID:      "uid-alice",
+			},
+			expected: true,
+		},
+		{
 			name: "forged privileged group",
 			requester: &templateapi.TemplateInstanceRequester{
 				Username: "alice",

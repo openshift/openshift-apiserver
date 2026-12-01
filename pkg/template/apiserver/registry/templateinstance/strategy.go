@@ -151,11 +151,14 @@ func (s *templateInstanceStrategy) validateImpersonation(templateInstance *templ
 		return field.ErrorList{field.Required(field.NewPath("spec.requester.username"), "")}
 	}
 
-	// The entire requester identity (username, uid, groups, extra) must match the
-	// authenticated user. Any deviation requires the "assign" permission;
-	// otherwise an attacker could forge group memberships (e.g.
-	// system:cluster-admins) that openshift-controller-manager would later
-	// impersonate when instantiating the template objects.
+	// The requester identity (username, uid, groups, extra) must match the
+	// authenticated user for every field it sets; unset fields are not claimed
+	// and are not compared, preserving compatibility with clients that only
+	// set spec.requester.username (the only required field). Any claimed field
+	// that deviates requires the "assign" permission; otherwise an attacker
+	// could forge group memberships (e.g. system:cluster-admins) that
+	// openshift-controller-manager would later impersonate when instantiating
+	// the template objects.
 	if !requesterIdentityMatchesUser(templateInstance.Spec.Requester, userinfo) {
 		if err := authorizationutil.Authorize(s.authorizationClient.SubjectAccessReviews(), userinfo, &authorizationv1.ResourceAttributes{
 			Namespace: templateInstance.Namespace,
@@ -172,31 +175,41 @@ func (s *templateInstanceStrategy) validateImpersonation(templateInstance *templ
 }
 
 // requesterIdentityMatchesUser returns true if the given TemplateInstanceRequester
-// represents the same identity as the given user.Info, comparing username, uid,
-// groups and extra. Group and extra ordering is not significant.
+// is compatible with the given user.Info. The username must always match; uid,
+// groups and extra are only compared when the requester sets them, so clients
+// that set only the username (the only required field) are unaffected. Group and
+// extra ordering is not significant.
 func requesterIdentityMatchesUser(requester *templateapi.TemplateInstanceRequester, userinfo user.Info) bool {
 	if requester == nil {
 		return false
 	}
 
-	if requester.Username != userinfo.GetName() || requester.UID != userinfo.GetUID() {
+	if requester.Username != userinfo.GetName() {
 		return false
 	}
 
-	requesterGroups := sets.New(requester.Groups...)
-	userGroups := sets.New(userinfo.GetGroups()...)
-	if !requesterGroups.Equal(userGroups) {
+	if requester.UID != "" && requester.UID != userinfo.GetUID() {
 		return false
 	}
 
-	userExtra := userinfo.GetExtra()
-	if len(requester.Extra) != len(userExtra) {
-		return false
-	}
-	for k, v := range userExtra {
-		other, ok := requester.Extra[k]
-		if !ok || !slices.Equal([]string(other), v) {
+	if len(requester.Groups) > 0 {
+		requesterGroups := sets.New(requester.Groups...)
+		userGroups := sets.New(userinfo.GetGroups()...)
+		if !requesterGroups.Equal(userGroups) {
 			return false
+		}
+	}
+
+	if len(requester.Extra) > 0 {
+		userExtra := userinfo.GetExtra()
+		if len(requester.Extra) != len(userExtra) {
+			return false
+		}
+		for k, v := range userExtra {
+			other, ok := requester.Extra[k]
+			if !ok || !slices.Equal([]string(other), v) {
+				return false
+			}
 		}
 	}
 
