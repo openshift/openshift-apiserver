@@ -3,11 +3,13 @@ package templateinstance
 import (
 	"context"
 	"errors"
+	"slices"
 
 	authorizationv1 "k8s.io/api/authorization/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	kutilerrors "k8s.io/apimachinery/pkg/util/errors"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apiserver/pkg/authentication/user"
 	apirequest "k8s.io/apiserver/pkg/endpoints/request"
@@ -149,7 +151,12 @@ func (s *templateInstanceStrategy) validateImpersonation(templateInstance *templ
 		return field.ErrorList{field.Required(field.NewPath("spec.requester.username"), "")}
 	}
 
-	if templateInstance.Spec.Requester.Username != userinfo.GetName() {
+	// The entire requester identity (username, uid, groups, extra) must match the
+	// authenticated user. Any deviation requires the "assign" permission;
+	// otherwise an attacker could forge group memberships (e.g.
+	// system:cluster-admins) that openshift-controller-manager would later
+	// impersonate when instantiating the template objects.
+	if !requesterIdentityMatchesUser(templateInstance.Spec.Requester, userinfo) {
 		if err := authorizationutil.Authorize(s.authorizationClient.SubjectAccessReviews(), userinfo, &authorizationv1.ResourceAttributes{
 			Namespace: templateInstance.Namespace,
 			Verb:      "assign",
@@ -157,11 +164,43 @@ func (s *templateInstanceStrategy) validateImpersonation(templateInstance *templ
 			Resource:  "templateinstances",
 			Name:      templateInstance.Name,
 		}); err != nil {
-			return field.ErrorList{field.Forbidden(field.NewPath("spec.requester.username"), "you do not have permission to set username")}
+			return field.ErrorList{field.Forbidden(field.NewPath("spec.requester"), "you do not have permission to set the requester identity")}
 		}
 	}
 
 	return nil
+}
+
+// requesterIdentityMatchesUser returns true if the given TemplateInstanceRequester
+// represents the same identity as the given user.Info, comparing username, uid,
+// groups and extra. Group and extra ordering is not significant.
+func requesterIdentityMatchesUser(requester *templateapi.TemplateInstanceRequester, userinfo user.Info) bool {
+	if requester == nil {
+		return false
+	}
+
+	if requester.Username != userinfo.GetName() || requester.UID != userinfo.GetUID() {
+		return false
+	}
+
+	requesterGroups := sets.New(requester.Groups...)
+	userGroups := sets.New(userinfo.GetGroups()...)
+	if !requesterGroups.Equal(userGroups) {
+		return false
+	}
+
+	userExtra := userinfo.GetExtra()
+	if len(requester.Extra) != len(userExtra) {
+		return false
+	}
+	for k, v := range userExtra {
+		other, ok := requester.Extra[k]
+		if !ok || !slices.Equal([]string(other), v) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // WarningsOnUpdate returns warnings for the given update.
