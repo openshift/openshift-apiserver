@@ -315,8 +315,8 @@ github.com/json-iterator/go
 ## explicit
 github.com/jteeuwen/go-bindata
 github.com/jteeuwen/go-bindata/go-bindata
-# github.com/klauspost/compress v1.18.0
-## explicit; go 1.22
+# github.com/klauspost/compress v1.18.0 => github.com/openshift-sustaining/compress v1.19.2-sec.1
+## explicit; go 1.24
 github.com/klauspost/compress
 github.com/klauspost/compress/fse
 github.com/klauspost/compress/huff0
@@ -2432,3 +2432,4 @@ sigs.k8s.io/yaml/goyaml.v3
 # k8s.io/pod-security-admission => k8s.io/pod-security-admission v0.33.3
 # k8s.io/sample-apiserver => k8s.io/sample-apiserver v0.33.3
 # golang.org/x/net => github.com/openshift-sustaining/net v0.50.0-sec.3
+# github.com/klauspost/compress => github.com/openshift-sustaining/compress v1.19.2-sec.1
