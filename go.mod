@@ -221,3 +221,5 @@ replace (
 )
 
 replace golang.org/x/net => github.com/openshift-sustaining/net v0.43.0-sec.3
+
+replace github.com/klauspost/compress => github.com/openshift-sustaining/compress v1.18.4-sec.1
