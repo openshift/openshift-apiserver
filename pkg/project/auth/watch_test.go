@@ -78,9 +78,11 @@ func TestFullIncoming(t *testing.T) {
 	watcher.cacheIncoming <- watch.Event{Type: watch.Added}
 
 	// this call should not block and we should see a failure
-	watcher.GroupMembershipChanged("ns-01", sets.NewString("bob"), sets.String{})
-	if len(fakeAuthCache.removed) != 1 {
-		t.Errorf("should have removed self")
+	if watcher.GroupMembershipChanged("ns-01", sets.NewString("bob"), sets.String{}) {
+		t.Errorf("should have reported overflow")
+	}
+	if len(fakeAuthCache.removed) != 0 {
+		t.Errorf("should not have called RemoveWatcher while the cache holds its lock")
 	}
 
 	err := wait.PollImmediate(10*time.Millisecond, 5*time.Second, func() (done bool, err error) {
@@ -115,6 +117,19 @@ func TestFullIncoming(t *testing.T) {
 		if !repeat {
 			break
 		}
+	}
+
+	// Watch() removes the watcher from the cache before closing the result channel.
+	select {
+	case _, ok := <-watcher.ResultChan():
+		if ok {
+			t.Fatalf("expected result channel to be closed")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timeout waiting for result channel to close")
+	}
+	if len(fakeAuthCache.removed) != 1 {
+		t.Errorf("should have removed self")
 	}
 }
 
@@ -437,4 +452,108 @@ func TestSendInitialEventsBookmark(t *testing.T) {
 			// expected - no more events
 		}
 	})
+}
+
+// newTestAuthorizationCache returns a real AuthorizationCache (not fakeAuthCache) so that tests
+// exercise the actual watcherLock locking behavior.
+func newTestAuthorizationCache() *AuthorizationCache {
+	mockClient := fakev1.NewSimpleClientset()
+	informers := informersv1.NewSharedInformerFactory(mockClient, controller.NoResyncPeriodFunc())
+	return NewAuthorizationCache(
+		informers.Core().V1().Namespaces().Lister(),
+		informers.Core().V1().Namespaces().Informer(),
+		&mockReviewer{},
+		informers.Rbac().V1(),
+	)
+}
+
+// TestNotifyWatchersRemovesOverflowedWatcher is a regression test for a self-deadlock: when a
+// watcher's cacheIncoming buffer overflowed, GroupMembershipChanged called RemoveWatcher, which
+// re-acquired the non-reentrant watcherLock already held by notifyWatchers.  It runs against the real
+// AuthorizationCache (not fakeAuthCache) so that it exercises the real locking.
+func TestNotifyWatchersRemovesOverflowedWatcher(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// users with access passed on the notification
+		users sets.String
+		// expected event type delivered to the healthy watcher
+		expected watch.EventType
+	}{
+		{name: "added overflow", users: sets.NewString("bob"), expected: watch.Added},
+		{name: "deleted overflow", users: sets.NewString("alice"), expected: watch.Deleted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			full, _, stopCh := newTestWatcher("bob", nil, matchAllPredicate(), false, newNamespaces("ns-01")...)
+			defer close(stopCh)
+			healthy, _, stopCh2 := newTestWatcher("bob", nil, matchAllPredicate(), false, newNamespaces("ns-01")...)
+			defer close(stopCh2)
+
+			authCache := newTestAuthorizationCache()
+			for _, w := range []*userProjectWatcher{full, healthy} {
+				w.authCache = authCache
+				if tc.expected == watch.Deleted {
+					// the watcher must already know the project to emit a Deleted event
+					w.knownProjects["ns-01"] = "1"
+				}
+			}
+			// an unbuffered channel with no reader behaves like a full buffer
+			full.cacheIncoming = make(chan watch.Event)
+			// register the full watcher first so that removing it shifts the healthy one into its slot
+			authCache.AddWatcher(full)
+			authCache.AddWatcher(healthy)
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				authCache.notifyWatchers("ns-01", nil, tc.users, sets.String{})
+			}()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("notifyWatchers deadlocked on a watcher with a full buffer")
+			}
+
+			authCache.watcherLock.Lock()
+			watchers := append([]CacheWatcher(nil), authCache.watchers...)
+			authCache.watcherLock.Unlock()
+			if len(watchers) != 1 || watchers[0] != CacheWatcher(healthy) {
+				t.Fatalf("expected only the healthy watcher to remain, got %v", watchers)
+			}
+
+			select {
+			case event := <-healthy.cacheIncoming:
+				if event.Type != tc.expected {
+					t.Errorf("expected %v event for healthy watcher, got %v", tc.expected, event)
+				}
+			default:
+				t.Errorf("healthy watcher did not receive the event")
+			}
+
+			// Watch() on the overflowed watcher surfaces the error and exits; its deferred
+			// RemoveWatcher is a harmless no-op since the cache already dropped it.
+			go full.Watch()
+			select {
+			case event := <-full.ResultChan():
+				if event.Type != watch.Error {
+					t.Errorf("expected error event, got %v", event)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("timeout waiting for error event")
+			}
+			select {
+			case _, ok := <-full.ResultChan():
+				if ok {
+					t.Errorf("expected result channel to be closed")
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("timeout waiting for result channel to close")
+			}
+
+			authCache.watcherLock.Lock()
+			defer authCache.watcherLock.Unlock()
+			if len(authCache.watchers) != 1 || authCache.watchers[0] != CacheWatcher(healthy) {
+				t.Errorf("expected only the healthy watcher to remain, got %v", authCache.watchers)
+			}
+		})
+	}
 }

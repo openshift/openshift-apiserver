@@ -675,9 +675,22 @@ func addSubjectsToNamespace(subjectRecordStore cache.Store, subjects []string, n
 func (ac *AuthorizationCache) notifyWatchers(namespace string, exists *reviewRecord, users, groups sets.String) {
 	ac.watcherLock.Lock()
 	defer ac.watcherLock.Unlock()
+
+	// Watchers that report failure are dropped here, under the lock we already hold.
+	// The slice is filtered in place rather than via RemoveWatcher so that removals don't disturb
+	// the iteration (and watcherLock is not reentrant).
+	kept := ac.watchers[:0]
 	for _, watcher := range ac.watchers {
-		watcher.GroupMembershipChanged(namespace, users, groups)
+		if watcher.GroupMembershipChanged(namespace, users, groups) {
+			kept = append(kept, watcher)
+		}
 	}
+
+	// clear the tail so removed watchers can be garbage collected
+	for i := len(kept); i < len(ac.watchers); i++ {
+		ac.watchers[i] = nil
+	}
+	ac.watchers = kept
 }
 
 // cacheReviewRecord updates the cache based on the request processed

@@ -24,7 +24,11 @@ import (
 type CacheWatcher interface {
 	// GroupMembershipChanged is called serially for all changes for all watchers.  This method MUST NOT BLOCK.
 	// The serial nature makes reasoning about the code easy, but if you block in this method you will doom all watchers.
-	GroupMembershipChanged(namespaceName string, users, groups sets.String)
+	// It is called while the cache holds its watcher lock, so it MUST NOT call back into the cache's
+	// AddWatcher or RemoveWatcher.
+	// It returns false if the watcher has failed (for instance, its buffer overflowed) and should be removed
+	// from the cache; the caller removes it and will not notify it again.
+	GroupMembershipChanged(namespaceName string, users, groups sets.String) (ok bool)
 }
 
 type WatchableCache interface {
@@ -131,10 +135,10 @@ func NewUserProjectWatcher(user user.Info, visibleNamespaces sets.String, projec
 	return w
 }
 
-func (w *userProjectWatcher) GroupMembershipChanged(namespaceName string, users, groups sets.String) {
+func (w *userProjectWatcher) GroupMembershipChanged(namespaceName string, users, groups sets.String) bool {
 	if !w.visibleNamespaces.Has("*") && !w.visibleNamespaces.Has(namespaceName) {
 		// this user is scoped to a level that shouldn't see this update
-		return
+		return true
 	}
 
 	hasAccess := users.Has(w.user.GetName()) || groups.HasAny(w.user.GetGroups()...)
@@ -142,7 +146,7 @@ func (w *userProjectWatcher) GroupMembershipChanged(namespaceName string, users,
 	namespaceExternal, err := projectutil.ConvertNamespaceFromExternal(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespaceName}})
 	if err != nil {
 		utilruntime.HandleError(err)
-		return
+		return true
 	}
 	switch {
 	// this means that we were removed from the project
@@ -155,21 +159,20 @@ func (w *userProjectWatcher) GroupMembershipChanged(namespaceName string, users,
 			Object: namespaceExternal,
 		}:
 		default:
-			// remove the watcher so that we wont' be notified again and block
-			w.authCache.RemoveWatcher(w)
-			w.cacheError <- errors.New("delete notification timeout")
+			w.sendCacheError(errors.New("delete notification timeout"))
+			return false
 		}
 
 	case hasAccess:
 		namespace, err := w.projectCache.GetNamespace(namespaceName)
 		if err != nil {
 			utilruntime.HandleError(err)
-			return
+			return true
 		}
 		namespaceInternal, err := projectutil.ConvertNamespaceFromExternal(namespace)
 		if err != nil {
 			utilruntime.HandleError(err)
-			return
+			return true
 		}
 		event := watch.Event{
 			Type:   watch.Added,
@@ -182,7 +185,7 @@ func (w *userProjectWatcher) GroupMembershipChanged(namespaceName string, users,
 
 			// if we've already notified for this particular resourceVersion, there's no work to do
 			if lastResourceVersion == namespace.ResourceVersion {
-				return
+				return true
 			}
 		}
 		w.knownProjects[namespaceName] = namespace.ResourceVersion
@@ -190,13 +193,22 @@ func (w *userProjectWatcher) GroupMembershipChanged(namespaceName string, users,
 		select {
 		case w.cacheIncoming <- event:
 		default:
-			// remove the watcher so that we won't be notified again and block
-			w.authCache.RemoveWatcher(w)
-			w.cacheError <- errors.New("add notification timeout")
+			w.sendCacheError(errors.New("add notification timeout"))
+			return false
 		}
 
 	}
 
+	return true
+}
+
+func (w *userProjectWatcher) sendCacheError(err error) {
+	// tell the cache to remove us so that we won't be notified again and block
+	select {
+	case w.cacheError <- err:
+	default:
+		// an error is already pending; Watch() will terminate on that one.
+	}
 }
 
 // Watch pulls stuff from etcd, converts, and pushes out the outgoing channel. Meant to be
